@@ -145,6 +145,9 @@ func (l *lazyClientConn[T]) doWriteHandshakeWithData(extra []byte) int {
 		}
 	}
 	l.werr = buf.Flush()
+	if l.werr != nil {
+		n = max(0, n-buf.Buffered())
+	}
 	return n
 }
 

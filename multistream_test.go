@@ -963,3 +963,24 @@ func TestOnceFunc(t *testing.T) {
 		t.Fatalf("should have run only once")
 	}
 }
+
+type errWriter struct {
+	err error
+}
+
+func (e errWriter) Read(p []byte) (int, error)  { return 0, io.EOF }
+func (e errWriter) Write(p []byte) (int, error) { return 0, e.err }
+func (e errWriter) Close() error                { return nil }
+
+func TestLazyClientWriteFlushErrorReturnsActualWrittenCount(t *testing.T) {
+	wantErr := errors.New("write failed")
+	lc := NewMSSelect(errWriter{err: wantErr}, "/test/1.0.0")
+
+	n, err := lc.Write([]byte("hello"))
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("expected %v, got %v", wantErr, err)
+	}
+	if n != 0 {
+		t.Fatalf("expected 0 bytes written when flush fails, got %d", n)
+	}
+}
