@@ -5,6 +5,7 @@ package multistream
 
 import (
 	"bufio"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -66,26 +67,23 @@ type LazyConn interface {
 	Flush() error
 }
 
-func writeUvarint(w io.Writer, i uint64) error {
-	varintbuf := make([]byte, 16)
-	n := varint.PutUvarint(varintbuf, i)
-	_, err := w.Write(varintbuf[:n])
-	if err != nil {
-		return err
-	}
-	return nil
+// maxTokenSize is the largest token we accept, including its trailing newline.
+const maxTokenSize = 1024
+
+// tokenBuffer holds the scratch space to read or write one token. It would
+// otherwise escape to the heap for every token.
+type tokenBuffer struct {
+	byteReader
+	buf [maxTokenSize]byte
 }
 
-func delimWriteBuffered(w io.Writer, mes []byte) error {
-	bw := getWriter(w)
-	defer putWriter(bw)
+var tokenBufferPool = sync.Pool{
+	New: func() any { return new(tokenBuffer) },
+}
 
-	err := delimWrite(bw, mes)
-	if err != nil {
-		return err
-	}
-
-	return bw.Flush()
+func (t *tokenBuffer) release() {
+	t.Reader = nil
+	tokenBufferPool.Put(t)
 }
 
 func delitmWriteAll(w io.Writer, messages ...[]byte) error {
@@ -98,22 +96,17 @@ func delitmWriteAll(w io.Writer, messages ...[]byte) error {
 	return nil
 }
 
-func delimWrite(w io.Writer, mes []byte) error {
-	err := writeUvarint(w, uint64(len(mes)+1))
-	if err != nil {
-		return err
-	}
+// delimWrite writes mes, with its length prefix and trailing newline, in a
+// single write.
+func delimWrite[M ~string | ~[]byte](w io.Writer, mes M) error {
+	t := tokenBufferPool.Get().(*tokenBuffer)
+	defer t.release()
 
-	_, err = w.Write(mes)
-	if err != nil {
-		return err
-	}
-
-	_, err = w.Write([]byte{'\n'})
-	if err != nil {
-		return err
-	}
-	return nil
+	b := binary.AppendUvarint(t.buf[:0], uint64(len(mes)+1))
+	b = append(b, mes...)
+	b = append(b, '\n')
+	_, err := w.Write(b)
+	return err
 }
 
 func fulltextMatch[T StringLike](s T) func(T) bool {
@@ -176,17 +169,19 @@ func (msm *MultistreamMuxer[T]) Protocols() []T {
 // fails because of a ProtocolID mismatch.
 var ErrIncorrectVersion = errors.New("client connected with incorrect version")
 
-func (msm *MultistreamMuxer[T]) findHandler(proto T) *Handler[T] {
+// findHandler reports whether proto is supported. The handler of a supported
+// protocol can be nil.
+func (msm *MultistreamMuxer[T]) findHandler(proto T) (handler HandlerFunc[T], found bool) {
 	msm.handlerlock.RLock()
 	defer msm.handlerlock.RUnlock()
 
-	for _, h := range msm.handlers {
-		if h.MatchFunc(proto) {
-			return &h
+	for i := range msm.handlers {
+		if msm.handlers[i].MatchFunc(proto) {
+			return msm.handlers[i].Handle, true
 		}
 	}
 
-	return nil
+	return nil, false
 }
 
 // Negotiate performs protocol selection and returns the protocol name and
@@ -203,7 +198,7 @@ func (msm *MultistreamMuxer[T]) Negotiate(rwc io.ReadWriteCloser) (proto T, hand
 	// Ignore the error here.  We want the handshake to finish, even if the
 	// other side has closed this rwc for writing. They may have sent us a
 	// message and closed. Future writers will get an error anyways.
-	_ = delimWriteBuffered(rwc, []byte(ProtocolID))
+	_ = delimWrite(rwc, ProtocolID)
 	line, err := ReadNextToken[T](rwc)
 	if err != nil {
 		return "", nil, err
@@ -222,9 +217,9 @@ loop:
 			return "", nil, err
 		}
 
-		h := msm.findHandler(tok)
-		if h == nil {
-			if err := delimWriteBuffered(rwc, []byte("na")); err != nil {
+		h, found := msm.findHandler(tok)
+		if !found {
+			if err := delimWrite(rwc, "na"); err != nil {
 				return "", nil, err
 			}
 			continue loop
@@ -233,10 +228,10 @@ loop:
 		// Ignore the error here.  We want the handshake to finish, even if the
 		// other side has closed this rwc for writing. They may have sent us a
 		// message and closed. Future writers will get an error anyways.
-		_ = delimWriteBuffered(rwc, []byte(tok))
+		_ = delimWrite(rwc, tok)
 
 		// hand off processing to the sub-protocol handler
-		return tok, h.Handle, nil
+		return tok, h, nil
 	}
 
 }
@@ -255,32 +250,39 @@ func (msm *MultistreamMuxer[T]) Handle(rwc io.ReadWriteCloser) error {
 // ReadNextToken extracts a token from a Reader. It is used during
 // protocol negotiation and returns a string.
 func ReadNextToken[T StringLike](r io.Reader) (T, error) {
-	tok, err := ReadNextTokenBytes(r)
+	t := tokenBufferPool.Get().(*tokenBuffer)
+	defer t.release()
+
+	tok, err := t.readToken(r)
 	if err != nil {
 		return "", err
 	}
-
+	// Every negotiation starts with this token.
+	if string(tok) == ProtocolID {
+		return ProtocolID, nil
+	}
 	return T(tok), nil
 }
 
 // ReadNextTokenBytes extracts a token from a Reader. It is used
 // during protocol negotiation and returns a byte slice.
 func ReadNextTokenBytes(r io.Reader) ([]byte, error) {
-	data, err := lpReadBuf(r)
-	switch err {
-	case nil:
-		return data, nil
-	case ErrTooLarge:
-		return nil, ErrTooLarge
-	default:
+	t := tokenBufferPool.Get().(*tokenBuffer)
+	defer t.release()
+
+	tok, err := t.readToken(r)
+	if err != nil {
 		return nil, err
 	}
+	return append([]byte{}, tok...), nil
 }
 
-func lpReadBuf(r io.Reader) ([]byte, error) {
+// readToken returns a token that is only valid until t is released.
+func (t *tokenBuffer) readToken(r io.Reader) ([]byte, error) {
 	br, ok := r.(io.ByteReader)
 	if !ok {
-		br = &byteReader{r}
+		t.Reader = r
+		br = &t.byteReader
 	}
 
 	length, err := varint.ReadUvarint(br)
@@ -288,11 +290,11 @@ func lpReadBuf(r io.Reader) ([]byte, error) {
 		return nil, err
 	}
 
-	if length > 1024 {
+	if length > maxTokenSize {
 		return nil, ErrTooLarge
 	}
 
-	buf := make([]byte, length)
+	buf := t.buf[:length]
 	_, err = io.ReadFull(r, buf)
 	if err != nil {
 		if err == io.EOF {
@@ -306,22 +308,19 @@ func lpReadBuf(r io.Reader) ([]byte, error) {
 	}
 
 	// slice off the trailing newline
-	buf = buf[:length-1]
-
-	return buf, nil
-
+	return buf[:length-1], nil
 }
 
 // byteReader implements the ByteReader interface that ReadUVarint requires
 type byteReader struct {
 	io.Reader
+	b [1]byte
 }
 
 func (br *byteReader) ReadByte() (byte, error) {
-	var b [1]byte
-	n, err := br.Read(b[:])
+	n, err := br.Read(br.b[:])
 	if n == 1 {
-		return b[0], nil
+		return br.b[0], nil
 	}
 	if err == nil {
 		if n != 0 {
