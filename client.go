@@ -136,7 +136,7 @@ func readMultistreamHeader(r io.Reader) error {
 }
 
 func trySelect[T StringLike](proto T, rwc io.ReadWriteCloser) error {
-	err := delimWriteBuffered(rwc, []byte(proto))
+	err := delimWrite(rwc, proto)
 	if err != nil {
 		return err
 	}

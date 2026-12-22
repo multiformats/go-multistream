@@ -37,12 +37,12 @@ type once struct {
 	sem chan struct{}
 }
 
-func newOnce() *once {
+func newOnce() once {
 	o := once{
 		sem: make(chan struct{}, 1),
 	}
 	o.sem <- struct{}{}
-	return &o
+	return o
 }
 
 func (o *once) Do(f func()) {
@@ -66,11 +66,11 @@ func (o *once) Do(f func()) {
 // See: https://github.com/multiformats/go-multistream/issues/20
 type lazyClientConn[T StringLike] struct {
 	// Used to ensure we only trigger the write half of the handshake once.
-	rhandshakeOnce *once
+	rhandshakeOnce once
 	rerr           error
 
 	// Used to ensure we only trigger the read half of the handshake once.
-	whandshakeOnce *once
+	whandshakeOnce once
 	werr           error
 
 	// The sequence of protocols to negotiate.
@@ -131,7 +131,7 @@ func (l *lazyClientConn[T]) doWriteHandshakeWithData(extra []byte) int {
 	defer putWriter(buf)
 
 	for _, proto := range l.protos {
-		l.werr = delimWrite(buf, []byte(proto))
+		l.werr = delimWrite(buf, proto)
 		if l.werr != nil {
 			return 0
 		}
